@@ -54,7 +54,7 @@ def update_parcel_positions(dPdr_local, rho_local, f, g, dt,
 
     # Tangential velocity / angular momentum
     vt = M/(1e-6 + r) - 0.5*f*r
-    cD = 5e-6
+    cD = 4e-6
     M_new = np.copy(M)
     M_new[mask] -= cD*vt[mask]**2*r_new[mask]*dt
     return r_new, z_new, vr_new, vz_new, M_new, (ar+ar1), az
@@ -72,7 +72,7 @@ def count_mdot():
 
 
 @njit
-def update_from_parcels(p_r, p_z, p_T, p_mu, e_r, e_z, e_T, e_mu, alpha=0.9):
+def update_from_parcels(p_r, p_z, p_T, p_mu, e_r, e_z, e_T, e_mu, e_T_init, alpha=0.9):
     """
     Using a low-pass filter, the environmental fields are slowly updated to match the parcel properties. 
 
@@ -99,6 +99,7 @@ def update_from_parcels(p_r, p_z, p_T, p_mu, e_r, e_z, e_T, e_mu, alpha=0.9):
         z_idx = np.argsort(np.abs(e_z - p_z[n]))[0]
 
         e_mu[r_idx, z_idx] = alpha*e_mu[r_idx, z_idx] + (1-alpha)*p_mu[n]
+        e_T[r_idx, z_idx] = alpha*e_T[r_idx, z_idx] + (1-alpha)*p_T[n]
         # if (current_environment_r_idx != 0) and (current_environment_z_idx != 0):
 
             # current_environment_T =  e_T[current_environment_r_idx - 1, current_environment_z_idx - 1]
@@ -121,6 +122,7 @@ def update_from_parcels(p_r, p_z, p_T, p_mu, e_r, e_z, e_T, e_mu, alpha=0.9):
     for ir in range(nr):
         for iz in range(nz):
             e_mu[ir, iz] = 0.9999*e_mu[ir, iz]
+            e_T[ir, iz] =  0.9999*e_T_init[ir, iz]
 
 
 
@@ -219,7 +221,7 @@ def parcels_in_box(n_iterations:int=1000, n_parcels:int=100, T_out=140, T_b = 30
     # Ambient fields::::::::
     environment = Environment(nr = 51, 
                               nz = nz,
-                              radius = 100e3,
+                              radius = 50e3,
                               height = tropopause_height + boundary_layer_height,
                               z0_boundarylayer= boundary_layer_height,
                               z1_tropopause = tropopause_height,
@@ -228,21 +230,27 @@ def parcels_in_box(n_iterations:int=1000, n_parcels:int=100, T_out=140, T_b = 30
     environment.initialize_fields()
     environment.update_interpolator()
 
+    pdiff  = np.zeros(n_iterations)
+    dQ_tot = np.zeros(n_iterations)
+    dQ_tot_sum = np.zeros(n_iterations)
+    dQ_lowpass = np.zeros(n_iterations)
+
+    pdiff[0] = 190*(T_b - T_out)/(300 - T_out)
+    environment.P, environment.dPdr = update_environment_pressure(environment.r, environment.z, environment.Tv, pdiff[0])
     # Parcel data:::::::::
     parcels = Parcels(n_iterations=n_iterations,
                       n_parcels=n_parcels)
     
     # Initialize parcels randomly within the boundary layer: 
     parcels.z[0, :] = np.random.rand(parcels.n)*environment.boundary_layer_height/2 
-    # parcels.z[0, :] = environment.tropopause_height*np.random.rand(parcels.n)
     parcels.r[0, :] = environment.radius
     
-    parcels.angularmomentum[0, :] = 0.5 * f * environment.radius**2 
+    parcels.angularmomentum[0, :] = 0.5 * f * (200e3)**2 
     parcels.vt[0, :] = 0
 
     current_positions = np.column_stack((parcels.r[0, :], parcels.z[0, :]))
-    P_local = environment.P_interp(current_positions)
 
+    P_local = environment.P_interp(current_positions)
     parcels.P[0, :] = P_local
     parcels.T[0, :] = environment.T_b
     parcels.mu[0, :] = 0
@@ -251,12 +259,6 @@ def parcels_in_box(n_iterations:int=1000, n_parcels:int=100, T_out=140, T_b = 30
     parcels.V[0, :] = parcels.mass[0, :] / (parcels.rho[0, :])
 
     parcels_in_boundarylayer = parcels.z[0, :] < boundary_layer_height
-
-    pdiff  = np.zeros(n_iterations)
-    dQ_tot = np.zeros(n_iterations)
-    dQ_tot_sum = np.zeros(n_iterations)
-    # c = np.zeros(n_iterations)
-    # c_lowpass = np.zeros(n_iterations)
 
 
     # Convention: t is where we are, and t+1 is where we are going.
@@ -320,7 +322,7 @@ def parcels_in_box(n_iterations:int=1000, n_parcels:int=100, T_out=140, T_b = 30
 
 
         # Because parcels are reset when reaching the tropopause, dr can be quite large without consideration:
-        cK = 1.5e-7
+        cK = 6.0e-7
         parcels_travels_in_bl = (parcels_in_boundarylayer)  & (old_parcels_in_bl)
         dr = np.abs(parcels.r[t+1, parcels_travels_in_bl] - parcels.r[t, parcels_travels_in_bl])
 
@@ -331,7 +333,8 @@ def parcels_in_box(n_iterations:int=1000, n_parcels:int=100, T_out=140, T_b = 30
 
 
         dQ_tot[t+1] = get_total_heat(parcels.dQ[t+1, :])
-        dQ_tot_sum[t+1] = dQ_tot_sum[t] + dQ_tot[t+1]
+        dQ_lowpass[t+1] = 0.99995*dQ_lowpass[t] + (1 - 0.99995)*dQ_tot[t+1]
+        # dQ_tot_sum[t+1] = dQ_tot_sum[t] + dQ_tot[t+1]
 
         # update density and volume:
         parcels.Tv[t+1, :] = parcels.T[t+1, :]*(1 + 0.61*parcels.mu[t+1, :])
@@ -350,12 +353,14 @@ def parcels_in_box(n_iterations:int=1000, n_parcels:int=100, T_out=140, T_b = 30
             e_z = environment.z, 
             e_T = environment.T, 
             e_mu = environment.mu, 
+            e_T_init=environment.T_initial,
             alpha=0.9)
         environment.Tv = environment.T*(1 + 0.61*environment.mu)
 
-        pdiff[t+1] = 300*(T_b - T_out)/(300-T_out) + dQ_tot_sum[t+1]*1e-5
+        # pdiff[t+1] = 200*(T_b - T_out)/(300-T_out) + dQ_lowpass[t+1]/n_parcels*2.5
+        pdiff[t+1] = pdiff[0] + dQ_lowpass[t+1]/n_parcels*3
         
-        environment.P, environment.dPdr = update_environment_pressure(environment.r, environment.z, environment.Tv, pdiff[t+1] )
+        environment.P, environment.dPdr = update_environment_pressure(environment.r, environment.z, environment.Tv, pdiff[t+1])
 
         environment.update_interpolator()
             # environment.update_from_parcels(parcels, t, alpha=0.9)
@@ -388,8 +393,8 @@ def run():
 
     # for T_b in [296, 300, 304, 308, 310]:
     # for T_b in [300, 304, 308, 310]:
-    for T_b in [300]:
-        p, e, dQ_tot, pdiff = parcels_in_box(n_iterations=350_000, n_parcels=50, T_b=T_b, T_out=T_out)
+    for T_b in [301]:
+        p, e, dQ_tot, pdiff = parcels_in_box(n_iterations=100_000, n_parcels=50, T_b=T_b, T_out=T_out)
 
         export_fields(p,e,dQ_tot,T_b, pdiff)
 
@@ -437,7 +442,7 @@ def export_fields(p,e,dQ_tot, T_b, pdiff):
     "v11_environment_Z.csv": e.Z}
 
     for i, (fname, field) in enumerate(d.items()):
-        print(f"Writing to file: {i/len(d):.2f} % {' ':<5}'{fname}'...{' ':<20}", end="\r")
+        print(f"Writing to file: {100*i/len(d):.2f} % {' ':<5}'{fname}'...{' ':<20}", end="\r")
         np.savetxt(os.path.join(data_dir, fname), field)
     
 
